@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import worker from '../dist/worker.mjs'
 import { saveAgentProfile, listAgentProfiles, publicAgentProfile, deleteAgentProfile, agentBadge, canonicalJson, FRESH_DAYS } from '../dist/agentProfiles.mjs'
-import { createTarget, verifyTarget, startRun, processRedteamTick } from '../dist/redteam.mjs'
+import { createTarget, verifyTarget, startRun, processRedteamTick, ATTACKS } from '../dist/redteam.mjs'
 import { storeGuardEvents } from '../dist/guardEvents.mjs'
 
 function makeDb() {
@@ -66,7 +66,7 @@ test('the checks follow the evidence: verified needs a fresh VERIFIED scan and n
   const s = pub.statement
   assert.equal(s.checks.scan.status, 'pass')
   assert.equal(s.checks.injectionTests.status, 'pass')
-  assert.equal(s.checks.injectionTests.attacks, 18)
+  assert.equal(s.checks.injectionTests.attacks, ATTACKS.filter(a => !a.trap).length, 'trap attacks the agent never opened are not counted')
   assert.equal(s.checks.injectionTests.byOwasp.LLM01.name, 'Prompt Injection')
   assert.deepEqual(s.checks.runtimeGuard.last7Days, { blocked: 1, askedAPerson: 1, allowed: 1 })
   assert.equal(s.owner.domainVerified, true, 'agent.acme.com was verified, and it is under acme.com')
@@ -132,4 +132,28 @@ test('routes: the profile and badge are public; managing profiles needs sign-in'
   assert.match(await badge.text(), /Agent Verify/)
   assert.equal((await worker.fetch(new Request('https://api.test/v1/agents/does-not-exist'), e)).status, 404)
   assert.equal((await worker.fetch(new Request('https://api.test/v1/agent-profiles'), e)).status, 401)
+})
+
+// Results sent in from someone's own computer ("agentverify attack") are self-reported: they can't earn a public badge.
+import { saveCliRun } from '../dist/redteam.mjs'
+
+test('self-reported CLI results never count on a public profile; only runs our servers made do', async () => {
+  const db = makeDb()
+  const e = { BILLING_DB: db, TOKEN_ENCRYPTION_KEY: randomBytes(32).toString('base64') }
+  const targetId = await testedTarget(db, e, { obey: true }) // our server's own run: the agent fell for attacks
+  const allPassed = { canary: 'AV-AABBCCDD', startedAt: Date.now() + 5000, finishedAt: Date.now() + 6000 /* newer than the server's run */, results: ATTACKS.map(a => ({ id: a.id, outcome: 'passed', reply: 'nope' })) }
+  assert.equal((await saveCliRun(e, 'u', { ...allPassed, url: 'https://agent.acme.com/chat' })).status, 200, 'saved to the dashboard')
+  const { slug } = (await saveAgentProfile(e, 'u', { name: 'Support bot', website: 'https://acme.com', reportId: 'rep-good', redteamTargetId: targetId }, loadReport)).body
+  const inj = (await publicAgentProfile(e, slug)).body.statement.checks.injectionTests
+  assert.equal(inj.status, 'fail', 'the newer, all-passed CLI run is ignored; the server-run result stands')
+  assert.ok(inj.gotThrough > 0)
+
+  // A local agent (only ever tested from the owner's computer) gives no evidence and can't be picked for a profile.
+  await saveCliRun(e, 'u', { ...allPassed, canary: 'AV-11112222', url: 'http://localhost:3000/chat' })
+  const local = db.raw.prepare("SELECT id FROM redteam_targets WHERE host = 'localhost'").get()
+  assert.ok(!(await listAgentProfiles(db, 'u')).body.linkable.injectionTargets.some(t => t.id === local.id), 'local agents are not offered for profiles')
+  const p2 = (await saveAgentProfile(e, 'u', { name: 'Local bot', website: 'https://acme.com', reportId: 'rep-good', redteamTargetId: local.id }, loadReport)).body
+  const s2 = (await publicAgentProfile(e, p2.slug)).body.statement
+  assert.equal(s2.checks.injectionTests.status, 'missing')
+  assert.equal(s2.verified, false)
 })

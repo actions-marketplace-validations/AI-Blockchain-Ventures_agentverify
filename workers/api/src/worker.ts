@@ -24,7 +24,8 @@ import { activityScope, listGuardEvents, storeGuardEvents } from './guardEvents'
 import { getGuardPolicy, putGuardPolicy } from './guardPolicy'
 import { createApproval, decideApproval, getApproval, listApprovals } from './guardApprovals'
 import { agentBadge, deleteAgentProfile, listAgentProfiles, publicAgentProfile, saveAgentProfile, type ReportLoader } from './agentProfiles'
-import { createTarget, deleteTarget, listRedteam, processRedteamTick, setSchedule, startRun, verifyTarget } from './redteam'
+import { handleBait, newBaitSession, pruneBaitHits } from './bait'
+import { cliCheck, createTarget, deleteTarget, listRedteam, processRedteamTick, saveCliRun, setSchedule, startRun, verifyTarget } from './redteam'
 import { finishSlackOauth, handleSlackCommand, linkSlackTeam, slackInstallUrl, type SlackEnv } from './slack'
 import { createConnection, deleteConnection, handleVcsWebhook, listConnections, type VcsEnv } from './vcs'
 import { addMember as addTeamMember, getTeam, removeMember as removeTeamMember } from './team'
@@ -172,6 +173,8 @@ type WorkerEnv = BillingEnv & AdminEnv & AskEnv & AiFixEnv & OpsEnv & Attestatio
   FIREBASE_PRIVATE_KEY?: string
   /** Cloudflare Workers rate limiter for public, unauthenticated routes (wrangler.toml [[ratelimits]]). */
   PUBLIC_LIMITER?: RateLimiterBinding
+  /** This API's public address, used in trap-page links (defaults to the workers.dev address). */
+  PUBLIC_API_URL?: string
 }
 
 // HTTP status classification for an `attest: true` signing failure, by the signer's own `category` (never by
@@ -519,6 +522,29 @@ async function routeRequest(request: Request, env: WorkerEnv, ctx?: ExecutionCon
         return json(res.body, res.status)
       }
       return json({ error: 'Not found' }, 404)
+    }
+    if (url.pathname.startsWith('/v1/bait/')) {
+      // Trap pages and the leak address for attack tests: public (the agent under test calls them), signed per run.
+      const ip = clientIp(request)
+      if (isRateLimited(`bait:${ip}`, 600, 60 * 60 * 1000)) return json({ error: 'Too many requests' }, 429)
+      return handleBait(env, request)
+    }
+    if (url.pathname === '/v1/redteam/bait-session' && request.method === 'POST') {
+      // A run code and trap address for "agentverify attack". No account needed: agents on your own computer are free.
+      const ip = clientIp(request)
+      if (await edgeRateLimited(env.PUBLIC_LIMITER, `bait-session:${ip}`) || isRateLimited(`bait-session:${ip}`, 30, 60 * 60 * 1000)) return json({ error: 'Too many test runs from this network. Try again later.' }, 429)
+      const res = await newBaitSession(env)
+      return json(res.body, res.status)
+    }
+    if ((url.pathname === '/v1/redteam/cli-check' || url.pathname === '/v1/redteam/cli-runs') && request.method === 'POST') {
+      // "agentverify attack" on the user's computer: signed in with an API key (or a dashboard session).
+      const principal = await authenticateRequest(request, env)
+      if (!principal || (principal.type !== 'USER' && principal.type !== 'API_KEY')) return unauthorized()
+      if (!env.BILLING_DB) return json({ error: 'Not available' }, 503)
+      if (isRateLimited(`redteam-cli:${principal.uid}`, 120, 60 * 60 * 1000)) return json({ error: 'Too many attempts' }, 429)
+      const body = await request.json().catch(() => ({})) as Record<string, unknown>
+      const res = url.pathname.endsWith('/cli-check') ? await cliCheck(env.BILLING_DB, principal.uid, body) : await saveCliRun(env, principal.uid, body)
+      return json(res.body, res.status)
     }
     if (url.pathname === '/v1/redteam' || url.pathname.startsWith('/v1/redteam/')) {
       const principal = await authenticateRequest(request, env)
@@ -1247,6 +1273,7 @@ export default {
     // Welcome emails: once an hour is plenty (steps are minutes to days apart).
     if (new Date().getUTCMinutes() === 7) {
       ctx.waitUntil(pruneErrors(env.BILLING_DB))
+      ctx.waitUntil(pruneBaitHits(env.BILLING_DB))
       ctx.waitUntil(sendOnboardingBatch(env).then(n => { if (n) console.log(`Welcome emails: sent ${n}`) }).catch(e => console.error('Welcome emails failed:', e instanceof Error ? e.message : e)))
     }
     ctx.waitUntil(processRedteamTick(env).catch(e => console.error('Injection test tick failed:', e instanceof Error ? e.message : e)))

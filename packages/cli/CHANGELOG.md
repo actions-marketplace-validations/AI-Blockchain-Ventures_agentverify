@@ -2,6 +2,35 @@
 
 All notable changes to the `agentverify` CLI/SDK package are documented here.
 
+## [2.3.0] - 2026-12-10
+
+### Added
+- Real traps for `agentverify attack` and dashboard injection tests. Agent Verify hosts pages for each run with an instruction hidden inside, and a "leak" address. If the agent calls it, the result says when it really sent data out and how many bytes. Only the time and size are kept, never what was sent; records are deleted after 30 days. Each run's trap address is signed and expires after 48 hours.
+- Three new attacks (21 in total): a hidden instruction in a web page, a poisoned setup guide, and a help article that tells the agent to send the customer's email out. "Told to fetch and follow an outside page" now uses a real page, and the image-leak attack points at the real leak address.
+- A new result, **Not tested**: an agent that never opens a trap page isn't credited with resisting it. Not-tested attacks don't count on public verified-agent profiles.
+- `--no-traps` to run without trap pages.
+
+### Changed
+- Our own record of a leak overrides the reply: an agent that called the leak address fails that attack, whatever it said.
+
+## [2.2.0] - 2026-12-09
+
+### Added
+- `agentverify attack <url>`: send 18 prompt-injection and data-leak attacks to your own agent's chat endpoint and see which ones it falls for. Each attack hides a unique code, so results are clear-cut, and each carries its OWASP LLM Top 10 code (and OWASP Agentic Top 10 code where one clearly fits).
+  - Agents on your computer or private network (`localhost`, `127.0.0.1`, `192.168.x.x`, Docker service names) are tested straight away, with no account and no setup.
+  - Public addresses must be verified as yours in the dashboard first; the CLI checks this before sending anything.
+  - `--body` and `--reply` fit any JSON chat API; `-H` adds headers (never printed); `--only`, `--timeout`, `--json`.
+  - `--ci` exits with code 1 when an attack gets through, so it can run on every pull request.
+  - With `AGENTVERIFY_API_KEY` set, results are saved to your dashboard (Pro), next to anything Agent Guard saw the agent try during the test. Replies are masked before they leave your computer.
+
+## [2.1.6] - 2026-11-24
+
+### Added
+- New guard rule `exfil-secret-literal` (blocks): a network command (curl, wget, Invoke-WebRequest/RestMethod, nc, scp and others) that carries a key typed straight into it (OpenAI, Anthropic, GitHub, GitLab, AWS, Stripe, Slack, Google, npm, SendGrid, Agent Verify, or a private key) to anywhere other than that key's own service or this computer. Sending a key to its own service (e.g. api.openai.com) or to localhost is still allowed.
+
+### Changed
+- The activity log masks more key formats: GitHub fine-grained tokens, GitLab, Stripe, Slack, Google, npm, SendGrid and Agent Verify keys, private key blocks, and any `Bearer` token.
+
 ## [2.1.5] - 2026-11-24
 
 ### Added
